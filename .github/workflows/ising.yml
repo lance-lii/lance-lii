@@ -2,7 +2,7 @@ name: ising
 
 on:
   schedule:
-    - cron: "17 6 * * *" # daily
+    - cron: "17 * * * *" # hourly
   workflow_dispatch:
   push:
     branches: [main]

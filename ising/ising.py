@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -45,6 +46,47 @@ PALETTES = {
 CELL, GAP, LEFT, TOP = 11, 3, 2, 2
 FRAME_SECONDS = 0.18
 J = 1.0
+
+
+def fetch_profile(login: str) -> tuple[list[list[dict | None]], int]:
+    """Read the calendar from the public profile page, the same numbers visitors see.
+
+    The GraphQL calendar can lag the profile by a few contributions, so this is the
+    first choice and the API is the fallback.
+    """
+    req = urllib.request.Request(
+        f"https://github.com/users/{login}/contributions", headers={"User-Agent": "ising-contributions"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        html = resp.read().decode("utf-8")
+    counts = {}
+    for cid, text in re.findall(r'<tool-tip[^>]*\bfor="(contribution-day-component-\d+-\d+)"[^>]*>([^<]*)', html):
+        m = re.match(r"\s*(\d+|No) contributions?", text)
+        if m:
+            counts[cid] = 0 if m.group(1) == "No" else int(m.group(1))
+    names = list(LEVELS)
+    cells: dict[int, list[dict | None]] = {}
+    for tag in re.findall(r"<td\b[^>]*ContributionCalendar-day[^>]*>", html):
+        date = re.search(r'data-date="([\d-]+)"', tag)
+        level = re.search(r'data-level="(\d)"', tag)
+        cid = re.search(r'id="(contribution-day-component-(\d+)-(\d+))"', tag)
+        if not (date and level and cid) or cid.group(1) not in counts:
+            continue
+        weekday, week = int(cid.group(2)), int(cid.group(3))
+        cells.setdefault(week, [None] * 7)[weekday] = {
+            "date": date.group(1),
+            "contributionCount": counts[cid.group(1)],
+            "contributionLevel": names[int(level.group(1))],
+            "weekday": weekday,
+        }
+    if len(cells) < 50:
+        raise ValueError(f"profile page parsed to {len(cells)} weeks")
+    grid = [cells[w] for w in sorted(cells)]
+    total = sum(d["contributionCount"] for col in grid for d in col if d)
+    m = re.search(r"([\d,]+)\s+contributions?\s+in the last year", html)
+    if m and int(m.group(1).replace(",", "")) != total:
+        raise ValueError(f"profile says {m.group(1)}, days add up to {total}")
+    return grid, total
 
 
 def fetch(login: str, token: str) -> tuple[list[list[dict | None]], int]:
@@ -163,17 +205,23 @@ def render(grid, total: int, frames, theme: str) -> str:
 def main() -> None:
     login = sys.argv[1] if len(sys.argv) > 1 else "lance-lii"
     out = Path(sys.argv[2] if len(sys.argv) > 2 else "dist")
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if not token:
-        raise SystemExit("Set GITHUB_TOKEN")
-    grid, total = fetch(login, token)
+    try:
+        grid, total = fetch_profile(login)
+        source = "profile page"
+    except Exception as err:  # page layout changed or unreachable: use the API
+        print(f"profile page unusable ({err}); falling back to the GraphQL API")
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if not token:
+            raise SystemExit("Set GITHUB_TOKEN")
+        grid, total = fetch(login, token)
+        source = "GraphQL API"
     field_sign = [[0 if d is None else (1 if d["contributionCount"] > 0 else -1) for d in col] for col in grid]
     last = next(d["date"] for col in reversed(grid) for d in reversed(col) if d)
     frames = simulate(field_sign, seed=int(last.replace("-", "")))
     out.mkdir(parents=True, exist_ok=True)
     for theme in PALETTES:
         (out / f"ising-{theme}.svg").write_text(render(grid, total, frames, theme), encoding="utf-8")
-    print(f"{total} contributions, {len(frames)} frames -> {out}")
+    print(f"{total} contributions ({source}), {len(frames)} frames -> {out}")
 
 
 if __name__ == "__main__":
